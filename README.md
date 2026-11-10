@@ -1,6 +1,6 @@
 # Inventory Management System
 
-A microservice-based inventory and order management system, built as a DevOps project.
+A scalable microservice-based inventory and order management system, built as a DevOps project.
 It has a Vue 3 web app in front of three FastAPI services that share a MongoDB database.
 
 ## Features
