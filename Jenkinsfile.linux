@@ -1,6 +1,6 @@
-// Jenkinsfile.linux: build and push Docker images to Docker Hub from the lab PC
+// Jenkinsfile.linux: CI/CD from the lab PC
 // Runs on the Ubuntu agent 'rootless-user-agent' (label: rootless-docker) with Rootless Docker.
-// Stages: check tools -> test the 3 backend services -> build 4 images -> push to Docker Hub
+// Stages: check tools -> test -> build 4 images -> push to Docker Hub -> deploy to the Azure VM
 // (The Windows laptop uses the other file, Jenkinsfile, which uses `bat` instead of `sh`.)
 
 // Groovy list of the backend services, used by several stages
@@ -14,6 +14,11 @@ pipeline {
         IMAGE_PREFIX   = 'ecommerce'
         // 'lab-' prefix so these tags never clash with the laptop's build numbers
         TAG            = "lab-${env.BUILD_NUMBER}"
+
+        // Azure deployment target (created by Terraform in ~/inventory-infra)
+        AZ_TENANT_ID   = 'b486d071-a8d2-4476-b2f7-be3757f17963'
+        AZ_RG          = 'inventory-app-rg'
+        AZ_VM          = 'inventory-vm'
     }
 
     options {
@@ -28,6 +33,7 @@ pipeline {
                     git --version
                     docker context show
                     docker info | grep -i rootless
+                    "$HOME/.local/bin/az" version --output none && echo "Azure CLI OK"
                 '''
             }
         }
@@ -75,19 +81,46 @@ pipeline {
                 }
             }
         }
+
+        stage('Deploy to Azure') {
+            steps {
+                // 'azure-sp' = service principal allowed to manage only the app's resource group
+                withCredentials([usernamePassword(credentialsId: 'azure-sp',
+                                                  usernameVariable: 'AZ_APP_ID',
+                                                  passwordVariable: 'AZ_SECRET')]) {
+                    sh '''
+                        # private Azure login folder for this build, deleted at the end
+                        export AZURE_CONFIG_DIR="$WORKSPACE/.azure"
+                        AZ="$HOME/.local/bin/az"
+
+                        "$AZ" login --service-principal --username "$AZ_APP_ID" --password="$AZ_SECRET" --tenant "$AZ_TENANT_ID" --output none
+
+                        # Runs on the VM through the Azure API (no SSH needed):
+                        # pull the new :latest images and restart only the containers that changed
+                        "$AZ" vm run-command invoke -g "$AZ_RG" -n "$AZ_VM" --command-id RunShellScript \
+                            --scripts "cd /opt/app && docker compose pull && docker compose up -d && docker image prune -f && docker compose ps" \
+                            --query "value[0].message" -o tsv
+
+                        "$AZ" logout || true
+                        rm -rf "$AZURE_CONFIG_DIR"
+                    '''
+                }
+            }
+        }
     }
 
     post {
         always {
-            // shared lab PC: never leave the Docker Hub login behind
+            // shared lab PC: never leave logins behind
             sh 'docker logout || true'
+            sh 'rm -rf "$WORKSPACE/.azure" || true'
             sh 'docker image prune -f || true'
         }
         success {
-            echo "Build ${TAG} passed: 4 images pushed to Docker Hub."
+            echo "Build ${TAG} passed: images pushed and deployed to Azure."
         }
         failure {
-            echo 'Pipeline failed: open the red stage to see why. Nothing broken was pushed.'
+            echo 'Pipeline failed: open the red stage to see why.'
         }
     }
 }
