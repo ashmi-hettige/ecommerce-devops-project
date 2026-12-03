@@ -33,7 +33,10 @@ pipeline {
                     git --version
                     docker context show
                     docker info | grep -i rootless
-                    "$HOME/.local/bin/az" version --output none && echo "Azure CLI OK"
+                    # find the Azure CLI wherever it is installed on this PC
+                    AZ="$(command -v az || echo "$HOME/.local/bin/az")"
+                    echo "Azure CLI: $AZ"
+                    "$AZ" version --output none && echo "Azure CLI OK"
                 '''
             }
         }
@@ -91,7 +94,7 @@ pipeline {
                     sh '''
                         # private Azure login folder for this build, deleted at the end
                         export AZURE_CONFIG_DIR="$WORKSPACE/.azure"
-                        AZ="$HOME/.local/bin/az"
+                        AZ="$(command -v az || echo "$HOME/.local/bin/az")"
 
                         "$AZ" login --service-principal --username "$AZ_APP_ID" --password="$AZ_SECRET" --tenant "$AZ_TENANT_ID" --output none
 
