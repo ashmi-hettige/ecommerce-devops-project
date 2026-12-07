@@ -1,0 +1,83 @@
+---
+# Ansible playbook: configure the Azure VM and deploy the app.
+# Safe to run many times (idempotent): it only changes what is different.
+#
+# Run by hand:   ansible-playbook deploy.yml --private-key ~/.ssh/inventory_vm
+# Other version: ansible-playbook deploy.yml --private-key ~/.ssh/inventory_vm -e image_tag=ci-5
+
+- name: Deploy the inventory app to the Azure VM
+  hosts: web
+  become: true
+
+  vars:
+    dockerhub_user: ashmihettige
+    image_tag: latest
+    app_dir: /opt/app
+
+  tasks:
+    - name: Install Docker (skipped if Docker is already installed)
+      ansible.builtin.shell: curl -fsSL https://get.docker.com | sh
+      args:
+        creates: /usr/bin/docker
+
+    - name: Make sure the app folder exists
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Check that the secrets file (.env) from Terraform/cloud-init is there
+      ansible.builtin.stat:
+        path: "{{ app_dir }}/.env"
+      register: env_file
+
+    - name: Stop if the secrets file is missing
+      ansible.builtin.fail:
+        msg: "{{ app_dir }}/.env is missing. It holds the JWT secret and admin password created by Terraform."
+      when: not env_file.stat.exists
+
+    - name: Write docker-compose.yml with the image tag to deploy
+      ansible.builtin.template:
+        src: templates/docker-compose.yml.j2
+        dest: "{{ app_dir }}/docker-compose.yml"
+        mode: "0644"
+
+    - name: Pull the images from Docker Hub
+      ansible.builtin.command: docker compose pull
+      args:
+        chdir: "{{ app_dir }}"
+      changed_when: false
+
+    - name: Start or update the containers
+      ansible.builtin.command: docker compose up -d --remove-orphans
+      args:
+        chdir: "{{ app_dir }}"
+      register: compose_up
+      changed_when: >-
+        'Recreate' in compose_up.stderr or
+        'Created' in compose_up.stderr or
+        'Started' in compose_up.stderr
+
+    - name: Wait until the website answers on the VM
+      ansible.builtin.uri:
+        url: http://localhost/
+        status_code: 200
+      register: site
+      retries: 12
+      delay: 5
+      until: site.status == 200
+
+    - name: Remove old unused images to save disk space
+      ansible.builtin.command: docker image prune -f
+      changed_when: false
+
+    - name: List the running containers
+      ansible.builtin.command: docker compose ps
+      args:
+        chdir: "{{ app_dir }}"
+      register: compose_ps
+      changed_when: false
+
+    - name: Show the running containers
+      ansible.builtin.debug:
+        var: compose_ps.stdout_lines

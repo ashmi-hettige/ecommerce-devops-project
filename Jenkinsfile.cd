@@ -1,0 +1,76 @@
+// Jenkinsfile.cd: the CD pipeline (Continuous Deployment), lab PC
+// Check tools -> deploy with Ansible -> smoke test the live website
+// Started automatically by the CI pipeline, or by hand with "Build with Parameters" (e.g. to roll back).
+
+pipeline {
+    agent { label 'rootless-docker' }
+
+    parameters {
+        string(name: 'IMAGE_TAG',
+               defaultValue: 'latest',
+               description: 'Docker Hub image tag to deploy, e.g. ci-5 (use an older one to roll back)')
+    }
+
+    environment {
+        SITE_URL = 'http://ashmi-inventory.eastasia.cloudapp.azure.com'
+        ANSIBLE_HOST_KEY_CHECKING = 'False'
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    stages {
+        stage('Check tools') {
+            steps {
+                sh '''
+                    AP="$(command -v ansible-playbook || ls "$HOME/ansible-venv/bin/ansible-playbook" "$HOME/.local/bin/ansible-playbook" 2>/dev/null | head -n 1)"
+                    [ -n "$AP" ] || { echo "ansible-playbook not found on this agent"; exit 1; }
+                    echo "Using: $AP"
+                    "$AP" --version | head -n 1
+                    echo "Deploying image tag: $IMAGE_TAG"
+                '''
+            }
+        }
+
+        stage('Deploy with Ansible') {
+            steps {
+                // 'azure-vm-ssh' = Jenkins credential holding the VM's SSH private key (from Terraform)
+                withCredentials([sshUserPrivateKey(credentialsId: 'azure-vm-ssh',
+                                                   keyFileVariable: 'SSH_KEY')]) {
+                    dir('ansible') {
+                        sh '''
+                            AP="$(command -v ansible-playbook || ls "$HOME/ansible-venv/bin/ansible-playbook" "$HOME/.local/bin/ansible-playbook" 2>/dev/null | head -n 1)"
+                            "$AP" deploy.yml --private-key "$SSH_KEY" -e "image_tag=$IMAGE_TAG"
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Smoke test') {
+            steps {
+                // Check the live website from outside, like a real user
+                sh '''
+                    for i in 1 2 3 4 5 6; do
+                        code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "$SITE_URL/" || true)
+                        echo "Attempt $i: HTTP $code"
+                        [ "$code" = "200" ] && exit 0
+                        sleep 10
+                    done
+                    echo "Website did not return HTTP 200"
+                    exit 1
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "CD passed: version ${params.IMAGE_TAG} is live at ${SITE_URL}"
+        }
+        failure {
+            echo 'CD failed: open the red stage to see why.'
+        }
+    }
+}

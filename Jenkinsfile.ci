@@ -1,0 +1,100 @@
+// Jenkinsfile.ci: the CI pipeline (Continuous Integration), lab PC
+// Check tools -> test -> build 4 images -> push to Docker Hub -> start the CD pipeline
+// Runs on the Ubuntu agent 'rootless-user-agent' (label: rootless-docker) with Rootless Docker.
+
+// Groovy list of the backend services, used by several stages
+def SERVICES = ['auth-service', 'inventory-service', 'order-service']
+
+pipeline {
+    agent { label 'rootless-docker' }
+
+    environment {
+        DOCKERHUB_USER = 'ashmihettige'
+        IMAGE_PREFIX   = 'ecommerce'
+        // 'ci-' prefix: every CI build gets its own image version on Docker Hub
+        TAG            = "ci-${env.BUILD_NUMBER}"
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    stages {
+        stage('Check tools') {
+            steps {
+                sh '''
+                    whoami
+                    git --version
+                    docker context show
+                    docker info | grep -i rootless
+                '''
+            }
+        }
+
+        stage('Test backend') {
+            steps {
+                script {
+                    // Each test suite runs in a clean Python container: the agent only needs Docker
+                    for (svc in SERVICES) {
+                        echo "Running tests for ${svc}"
+                        sh "docker run --rm -e PYTHONDONTWRITEBYTECODE=1 -v \"${WORKSPACE}/backend/${svc}:/app\" -w /app python:3.12-slim sh -c 'pip install -q -r requirements-dev.txt && pytest -q -p no:cacheprovider'"
+                    }
+                }
+            }
+        }
+
+        stage('Build images') {
+            steps {
+                script {
+                    for (svc in SERVICES) {
+                        def image = "${DOCKERHUB_USER}/${IMAGE_PREFIX}-${svc}"
+                        sh "docker build -t ${image}:${TAG} -t ${image}:latest backend/${svc}"
+                    }
+                    def frontend = "${DOCKERHUB_USER}/${IMAGE_PREFIX}-frontend"
+                    sh "docker build -t ${frontend}:${TAG} -t ${frontend}:latest frontend"
+                }
+            }
+        }
+
+        stage('Push to Docker Hub') {
+            steps {
+                // 'dockerhub' = ID of the Jenkins credential (Docker Hub username + access token)
+                withCredentials([usernamePassword(credentialsId: 'dockerhub',
+                                                  usernameVariable: 'DH_USER',
+                                                  passwordVariable: 'DH_PASS')]) {
+                    sh 'echo "$DH_PASS" | docker login -u "$DH_USER" --password-stdin'
+                }
+                script {
+                    for (name in SERVICES + ['frontend']) {
+                        def image = "${DOCKERHUB_USER}/${IMAGE_PREFIX}-${name}"
+                        sh "docker push ${image}:${TAG}"
+                        sh "docker push ${image}:latest"
+                    }
+                }
+            }
+        }
+
+        stage('Trigger CD') {
+            steps {
+                // Hand over to the separate CD pipeline, telling it which version to deploy
+                build job: 'ecommerce-cd',
+                      wait: false,
+                      parameters: [string(name: 'IMAGE_TAG', value: "${TAG}")]
+            }
+        }
+    }
+
+    post {
+        always {
+            // shared lab PC: never leave the Docker Hub login behind
+            sh 'docker logout || true'
+            sh 'docker image prune -f || true'
+        }
+        success {
+            echo "CI passed: images ${TAG} pushed to Docker Hub, CD pipeline started."
+        }
+        failure {
+            echo 'CI failed: open the red stage to see why. Nothing was deployed.'
+        }
+    }
+}
