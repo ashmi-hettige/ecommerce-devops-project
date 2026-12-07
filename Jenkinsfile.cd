@@ -28,7 +28,7 @@ pipeline {
                     [ -n "$AP" ] || { echo "ansible-playbook not found on this agent"; exit 1; }
                     echo "Using: $AP"
                     "$AP" --version | head -n 1
-                    echo "Deploying image tag: $IMAGE_TAG"
+                    echo "Deploying image tag: ${IMAGE_TAG:-latest}"
                 '''
             }
         }
@@ -41,7 +41,8 @@ pipeline {
                     dir('ansible') {
                         sh '''
                             AP="$(command -v ansible-playbook || ls "$HOME/ansible-venv/bin/ansible-playbook" "$HOME/.local/bin/ansible-playbook" 2>/dev/null | head -n 1)"
-                            "$AP" deploy.yml --private-key "$SSH_KEY" -e "image_tag=$IMAGE_TAG"
+                            # an empty tag (e.g. the job's very first run) falls back to 'latest'
+                            "$AP" deploy.yml --private-key "$SSH_KEY" -e "image_tag=${IMAGE_TAG:-latest}"
                         '''
                     }
                 }
@@ -67,7 +68,7 @@ pipeline {
 
     post {
         success {
-            echo "CD passed: version ${params.IMAGE_TAG} is live at ${SITE_URL}"
+            echo "CD passed: version ${params.IMAGE_TAG ?: 'latest'} is live at ${SITE_URL}"
         }
         failure {
             echo 'CD failed: open the red stage to see why.'
